@@ -1,0 +1,590 @@
+# -*- coding: utf-8 -*-
+"""
+낚시봇 + 채집봇 통합 파일
+봇1: 낚시봇 (DISCORD_TOKEN_FISHING)
+봇2: 채집봇 (DISCORD_TOKEN_GATHERING)
+DB는 하나 공유 (SQLite WAL 모드 적용)
+"""
+
+import os
+import asyncio
+import random
+import sqlite3
+from datetime import datetime, timezone
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# =========================================================
+# CONFIG
+# =========================================================
+TOKEN_FISHING   = os.environ.get("DISCORD_TOKEN_FISHING")
+TOKEN_GATHERING = os.environ.get("DISCORD_TOKEN_GATHERING")
+TOKEN_COOKING   = os.environ.get("DISCORD_TOKEN_COOKING")
+DB_PATH         = os.path.join(os.path.dirname(__file__), "shared.db")
+COOLDOWN_MINUTES      = 10
+GATHER_COOLDOWN_HOURS = 12
+
+# =========================================================
+# 물고기 테이블
+# =========================================================
+FISH_TABLE = [
+    {"name": "하급 물고기",                              "weight": 40.00, "color": 0xAAAAAA},
+    {"name": "중하급 물고기",                            "weight": 28.34, "color": 0x88CC88},
+    {"name": "중급 물고기",                              "weight": 15.00, "color": 0x4499FF},
+    {"name": "중상급 물고기",                            "weight": 10.00, "color": 0xAA44FF},
+    {"name": "상급 물고기",                              "weight": 5.00,  "color": 0xFF8800},
+    {"name": "초 레어특급레전더리 무명물고기",            "weight": 0.10,  "color": 0xFF0000},
+    {"name": "갑자기 연락두절되는 회피만렙 무명물고기",   "weight": 0.05,  "color": 0xFF2299},
+    {"name": "킹갓제네럴 너에게 키스하는 무명물고기",     "weight": 0.01,  "color": 0xFFD700},
+    {"name": "겐티아나 물고기",                          "weight": 0.50, "color": 0xF7C8D0},
+    {"name": "스크 해파리",                              "weight": 0.50, "color": 0xC8E6C9},
+    {"name": "쿄 조개",                                  "weight": 0.50, "color": 0xC9D8F2},
+]
+FISH_NAMES   = [f["name"]   for f in FISH_TABLE]
+FISH_WEIGHTS = [f["weight"] for f in FISH_TABLE]
+FISH_COLORS  = {f["name"]: f["color"] for f in FISH_TABLE}
+RARE_FISH = {
+    "킹갓제네럴 너에게 키스하는 무명물고기",
+    "갑자기 연락두절되는 회피만렙 무명물고기",
+    "초 레어특급레전더리 무명물고기",
+    "겐티아나 물고기",
+    "스크 해파리",
+    "쿄 조개",
+}
+RARE_MESSAGES = {
+    "킹갓제네럴 너에게 키스하는 무명물고기": "이게 떴으면 당장 무명을 불러라",
+    "갑자기 연락두절되는 회피만렙 무명물고기": "빠밤빠밤빠밤 ㅊㅋ☆♡ 👍",
+    "초 레어특급레전더리 무명물고기": "빠밤빠밤빠밤 ㅊㅋ☆♡ 👍",
+    "겐티아나 물고기": "그때, 겐티아나가 나타났다.",
+    "스크 해파리": "퐁실퐁실 스크 해파리를 낚았다.",
+    "쿄 조개": "값이 꽤 나가보이는 조개를 낚았다."
+}
+
+# =========================================================
+# 채집 테이블
+# =========================================================
+GATHER_TABLE = [
+    {"name": None,           "weight": 20, "color": 0x555555, "title": "채집 실패",  "msg": "앗! 귀마개를 제대로 착용하지 않은 것 같다... 그만 의식을 잃고 말았다."},
+    {"name": "하급 맨드레이크", "weight": 40, "color": 0x88CC88, "title": "하급 채집",  "msg": "앗! 너무 거칠게 뽑다가 맨드레이크에 상처가 나고 말았다..."},
+    {"name": "중급 맨드레이크", "weight": 30, "color": 0x4499FF, "title": "중급 채집",  "msg": "앗! 나쁘지 않은 채집에 성공했다!"},
+    {"name": "상급 맨드레이크", "weight": 10, "color": 0xFFD700, "title": "상급 채집",  "msg": "앗! 크고 완벽한 맨드레이크를 획득했다!"},
+]
+GATHER_NAMES   = [g["name"]   for g in GATHER_TABLE]
+GATHER_WEIGHTS = [g["weight"] for g in GATHER_TABLE]
+VALID_GATHER   = [g["name"]   for g in GATHER_TABLE if g["name"]]
+
+# =========================================================
+# DB 함수
+# =========================================================
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""CREATE TABLE IF NOT EXISTS bag (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        item_name TEXT NOT NULL,
+        caught_at TEXT NOT NULL
+    )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS fish_cooldown (
+        user_id INTEGER PRIMARY KEY, last_time TEXT NOT NULL
+    )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS gather_cooldown (
+        user_id INTEGER PRIMARY KEY, last_time TEXT NOT NULL
+    )""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS fish_tickets (
+        user_id INTEGER PRIMARY KEY, tickets INTEGER DEFAULT 0
+    )""")
+    conn.commit()
+    conn.close()
+
+def add_item(user_id, item_name):
+    conn = get_db()
+    conn.execute("INSERT INTO bag (user_id, item_name, caught_at) VALUES (?,?,?)",
+                 (user_id, item_name, datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+    conn.close()
+
+def get_bag(user_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT item_name, COUNT(*) FROM bag WHERE user_id=? GROUP BY item_name", (user_id,))
+    rows = cur.fetchall()
+    conn.close()
+    return {r[0]: r[1] for r in rows}
+
+def clear_bag(user_id):
+    conn = get_db()
+    conn.execute("DELETE FROM bag WHERE user_id=?", (user_id,))
+    conn.commit()
+    conn.close()
+
+def total_items(user_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM bag WHERE user_id=?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+def remove_item(user_id, item_name, count):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM bag WHERE user_id=? AND item_name=? LIMIT ?", (user_id, item_name, count))
+    ids = [r[0] for r in cur.fetchall()]
+    if ids:
+        conn.execute(f"DELETE FROM bag WHERE id IN ({','.join('?'*len(ids))})", ids)
+    conn.commit()
+    conn.close()
+    return len(ids)
+
+def set_cooldown(user_id, table):
+    conn = get_db()
+    conn.execute(f"INSERT INTO {table} (user_id, last_time) VALUES (?,?) "
+                 f"ON CONFLICT(user_id) DO UPDATE SET last_time=excluded.last_time",
+                 (user_id, datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+    conn.close()
+
+def is_teacher(member):
+    return any(role.name == "교사" for role in member.roles)
+
+# --- 낚시권 관련 DB 함수 ---
+def get_tickets(user_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT tickets FROM fish_tickets WHERE user_id=?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+def add_tickets(user_id, amount):
+    conn = get_db()
+    conn.execute("""
+        INSERT INTO fish_tickets (user_id, tickets) VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET tickets = tickets + excluded.tickets
+    """, (user_id, amount))
+    conn.commit()
+    conn.close()
+
+def use_ticket(user_id):
+    conn = get_db()
+    conn.execute("UPDATE fish_tickets SET tickets = MAX(0, tickets - 1) WHERE user_id=?", (user_id,))
+    conn.commit()
+    conn.close()
+
+def remove_tickets(user_id, amount):
+    current = get_tickets(user_id)
+    actual_remove = min(current, amount)
+    new_amount = current - actual_remove
+    
+    conn = get_db()
+    conn.execute("INSERT INTO fish_tickets (user_id, tickets) VALUES (?, ?) "
+                 "ON CONFLICT(user_id) DO UPDATE SET tickets=?", (user_id, new_amount, new_amount))
+    conn.commit()
+    conn.close()
+    return actual_remove
+
+# =========================================================
+# 낚시봇
+# =========================================================
+fish_intents = discord.Intents.default()
+fish_intents.message_content = True
+fish_bot = commands.Bot(command_prefix="!", intents=fish_intents)
+
+@fish_bot.event
+async def on_ready():
+    init_db()
+    await fish_bot.tree.sync()
+    print(f"{fish_bot.user} 낚시봇 로그인 완료.")
+
+@fish_bot.event
+async def on_message(message):
+    if message.author.bot or message.content.strip() != "낚시!":
+        return
+    tickets = get_tickets(message.author.id)
+    if tickets <= 0:
+        await message.channel.send("미끼가 부족하다. <#1530463816910110782>에게 미끼를 구매하자.")
+        return
+    fish = random.choices(FISH_NAMES, weights=FISH_WEIGHTS, k=1)[0]
+    add_item(message.author.id, fish)
+    use_ticket(message.author.id)
+    is_rare = fish in RARE_FISH
+    embed = discord.Embed(
+        title="🎣 낚시 성공!" if not is_rare else "🌟✨ 엄청난 것을 낚았다!! ✨🌟",
+        description=f"**「{fish}」** 을(를) 낚았다!\n가방에 넣었다.",
+        color=FISH_COLORS.get(fish, 0x4499FF),
+    )
+    fish_count = sum(v for k, v in get_bag(message.author.id).items() if k in FISH_NAMES)
+    remaining_tickets = get_tickets(message.author.id)
+    embed.set_footer(text=f"{message.author.display_name}의 총 보유 물고기: {fish_count}마리 | 남은 미끼: {remaining_tickets}장")
+    await message.channel.send(embed=embed)
+    if is_rare:
+        await message.channel.send(RARE_MESSAGES.get(fish, "빠밤빠밤빠밤 ㅊㅋ☆♡ 👍"))
+
+@fish_bot.tree.command(name="낚시권부여", description="[교사 전용] 유저에게 낚시권을 부여한다")
+@app_commands.describe(유저="대상 유저", 횟수="부여할 낚시권 수")
+async def give_tickets(interaction: discord.Interaction, 유저: discord.Member, 횟수: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 횟수 <= 0:
+        await interaction.response.send_message("1 이상 입력해라.", ephemeral=True)
+        return
+    add_tickets(유저.id, 횟수)
+    await interaction.response.send_message(f"{유저.display_name}에게 낚시권 {횟수}장을 부여했다. (현재 {get_tickets(유저.id)}장)", ephemeral=True)
+
+@fish_bot.tree.command(name="낚시권회수", description="[교사 전용] 유저의 낚시권을 회수한다")
+@app_commands.describe(유저="대상 유저", 횟수="회수할 낚시권 수")
+async def remove_tickets_cmd(interaction: discord.Interaction, 유저: discord.Member, 횟수: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 횟수 <= 0:
+        await interaction.response.send_message("1 이상 입력해라.", ephemeral=True)
+        return
+    removed = remove_tickets(유저.id, 횟수)
+    await interaction.response.send_message(f"{유저.display_name}의 낚시권 {removed}장을 회수했다. (현재 {get_tickets(유저.id)}장)", ephemeral=True)
+
+@fish_bot.tree.command(name="ㅁㅣ끼확인", description="내 미끼가 몇 개 남았는지 확인한다")
+async def check_tickets(interaction: discord.Interaction):
+    tickets = get_tickets(interaction.user.id)
+    await interaction.response.send_message(f"남은 미끼: {tickets}장", ephemeral=True)
+
+@fish_bot.tree.command(name="가방", description="내 가방에 있는 물고기를 확인한다")
+async def fish_show_bag(interaction: discord.Interaction):
+    bag = get_bag(interaction.user.id)
+    fish_bag = {k: v for k, v in bag.items() if k in FISH_NAMES}
+    if not fish_bag:
+        await interaction.response.send_message("가방이 비었다. 낚시 좀 해라. 에휴", ephemeral=True)
+        return
+    order = {name: i for i, name in enumerate(FISH_NAMES)}
+    sorted_bag = sorted(fish_bag.items(), key=lambda x: order.get(x[0], 99))
+    embed = discord.Embed(title=f"{interaction.user.display_name}의 낚시 가방",
+                          description="\n".join(f"{n} × {c}개" for n, c in sorted_bag), color=0x4499FF)
+    embed.set_footer(text=f"총 {sum(fish_bag.values())}마리")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@fish_bot.tree.command(name="가방보기", description="[교사 전용] 다른 유저의 낚시 가방을 확인한다")
+@app_commands.describe(유저="가방을 볼 유저")
+async def fish_view_bag(interaction: discord.Interaction, 유저: discord.Member):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    bag = get_bag(유저.id)
+    fish_bag = {k: v for k, v in bag.items() if k in FISH_NAMES}
+    if not fish_bag:
+        await interaction.response.send_message(f"{유저.display_name}의 낚시 가방이 비었다.", ephemeral=True)
+        return
+    order = {name: i for i, name in enumerate(FISH_NAMES)}
+    sorted_bag = sorted(fish_bag.items(), key=lambda x: order.get(x[0], 99))
+    embed = discord.Embed(title=f"{유저.display_name}의 낚시 가방",
+                          description="\n".join(f"{n} × {c}개" for n, c in sorted_bag), color=0x4499FF)
+    embed.set_footer(text=f"총 {sum(fish_bag.values())}마리")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@fish_bot.tree.command(name="가방비우기", description="[교사 전용] 유저의 가방을 비운다")
+@app_commands.describe(유저="가방을 비울 유저")
+async def fish_empty_bag(interaction: discord.Interaction, 유저: discord.Member):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    count = total_items(유저.id)
+    if count == 0:
+        await interaction.response.send_message(f"{유저.display_name}의 가방이 이미 비었다.", ephemeral=True)
+        return
+    clear_bag(유저.id)
+    await interaction.response.send_message(f"{유저.display_name}의 가방을 비웠다. ({count}개 삭제)", ephemeral=True)
+
+@fish_bot.tree.command(name="물고기추가", description="[교사 전용] 유저 가방에 아이템을 추가한다")
+@app_commands.describe(유저="대상 유저", 물고기="아이템 이름", 수량="추가할 수량")
+async def fish_add(interaction: discord.Interaction, 유저: discord.Member, 물고기: str, 수량: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 물고기 not in FISH_NAMES:
+        await interaction.response.send_message(f"'{물고기}'는 없는 물고기다.", ephemeral=True)
+        return
+    if 수량 <= 0:
+        await interaction.response.send_message("수량은 1 이상이어야 한다.", ephemeral=True)
+        return
+    for _ in range(수량): add_item(유저.id, 물고기)
+    await interaction.response.send_message(f"{유저.display_name}의 가방에 {물고기} {수량}개를 추가했다.", ephemeral=True)
+
+@fish_bot.tree.command(name="물고기제거", description="[교사 전용] 유저 가방에서 물고기를 제거한다")
+@app_commands.describe(유저="대상 유저", 물고기="물고기 이름", 수량="제거할 수량")
+async def fish_remove(interaction: discord.Interaction, 유저: discord.Member, 물고기: str, 수량: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 물고기 not in FISH_NAMES:
+        await interaction.response.send_message(f"'{물고기}'는 없는 아이템이다.", ephemeral=True)
+        return
+    if 수량 <= 0:
+        await interaction.response.send_message("수량은 1 이상이어야 한다.", ephemeral=True)
+        return
+    removed = remove_item(유저.id, 물고기, 수량)
+    if removed == 0:
+        await interaction.response.send_message(f"{유저.display_name}의 가방에 {물고기}가 없다.", ephemeral=True)
+    else:
+        await interaction.response.send_message(f"{유저.display_name}의 가방에서 {물고기} {removed}개를 제거했다.", ephemeral=True)
+
+# =========================================================
+# 채집봇
+# =========================================================
+gather_intents = discord.Intents.default()
+gather_intents.message_content = True
+gather_bot = commands.Bot(command_prefix="?", intents=gather_intents)
+
+@gather_bot.event
+async def on_ready():
+    await gather_bot.tree.sync()
+    print(f"{gather_bot.user} 채집봇 로그인 완료.")
+
+def get_gather_cooldown_remaining(user_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT last_time FROM gather_cooldown WHERE user_id=?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    if not row: return 0
+    elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(row[0])).total_seconds()
+    return max(0, int(GATHER_COOLDOWN_HOURS * 3600 - elapsed))
+
+@gather_bot.event
+async def on_message(message):
+    if message.author.bot or message.content.strip() != "채집!":
+        return
+    remaining = get_gather_cooldown_remaining(message.author.id)
+    if remaining > 0:
+        hours = (remaining // 3600) + 1
+        await message.channel.send(f"오늘의 맨드레이크 채집은 이미 충분해요. {hours}시간 뒤에 다시 와요!")
+        return
+    result = random.choices(GATHER_TABLE, weights=GATHER_WEIGHTS, k=1)[0]
+    set_cooldown(message.author.id, "gather_cooldown")
+    if result["name"]:
+        add_item(message.author.id, result["name"])
+        desc = f"{result['msg']}\n**「{result['name']}」** 을(를) 가방에 넣었다."
+    else:
+        desc = f"{result['msg']}\n<#1530446891035131967>"
+    embed = discord.Embed(title=f"🌿 {result['title']}", description=desc, color=result["color"])
+    embed.set_footer(text=f"{message.author.display_name}의 총 보유 아이템: {total_items(message.author.id)}개")
+    await message.channel.send(embed=embed)
+
+@gather_bot.tree.command(name="가방", description="내 가방에 있는 맨드레이크를 확인한다")
+async def gather_show_bag(interaction: discord.Interaction):
+    bag = get_bag(interaction.user.id)
+    gather_bag = {k: v for k, v in bag.items() if k in VALID_GATHER}
+    if not gather_bag:
+        await interaction.response.send_message("가방이 비었다. 채집 좀 해라. 에휴", ephemeral=True)
+        return
+    order = {name: i for i, name in enumerate(VALID_GATHER)}
+    sorted_bag = sorted(gather_bag.items(), key=lambda x: order.get(x[0], 99))
+    embed = discord.Embed(title=f"{interaction.user.display_name}의 채집 가방",
+                          description="\n".join(f"{n} × {c}개" for n, c in sorted_bag), color=0x88CC88)
+    embed.set_footer(text=f"총 {sum(gather_bag.values())}개")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@gather_bot.tree.command(name="가방보기", description="[교사 전용] 다른 유저의 채집 가방을 확인한다")
+@app_commands.describe(유저="가방을 볼 유저")
+async def gather_view_bag(interaction: discord.Interaction, 유저: discord.Member):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    bag = get_bag(유저.id)
+    gather_bag = {k: v for k, v in bag.items() if k in VALID_GATHER}
+    if not gather_bag:
+        await interaction.response.send_message(f"{유저.display_name}의 채집 가방이 비었다.", ephemeral=True)
+        return
+    order = {name: i for i, name in enumerate(VALID_GATHER)}
+    sorted_bag = sorted(gather_bag.items(), key=lambda x: order.get(x[0], 99))
+    embed = discord.Embed(title=f"{유저.display_name}의 채집 가방",
+                          description="\n".join(f"{n} × {c}개" for n, c in sorted_bag), color=0x88CC88)
+    embed.set_footer(text=f"총 {sum(gather_bag.values())}개")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@gather_bot.tree.command(name="가방비우기", description="[교사 전용] 유저의 가방을 비운다")
+@app_commands.describe(유저="가방을 비울 유저")
+async def gather_empty_bag(interaction: discord.Interaction, 유저: discord.Member):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    count = total_items(유저.id)
+    if count == 0:
+        await interaction.response.send_message(f"{유저.display_name}의 가방이 이미 비었다.", ephemeral=True)
+        return
+    clear_bag(유저.id)
+    await interaction.response.send_message(f"{유저.display_name}의 가방을 비웠다. ({count}개 삭제)", ephemeral=True)
+
+@gather_bot.tree.command(name="아이템추가", description="[교사 전용] 유저 가방에 아이템을 추가한다")
+@app_commands.describe(유저="대상 유저", 아이템="아이템 이름", 수량="추가할 수량")
+async def gather_add(interaction: discord.Interaction, 유저: discord.Member, 아이템: str, 수량: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 아이템 not in VALID_GATHER:
+        await interaction.response.send_message(f"'{아이템}'는 없는 맨드레이크다.", ephemeral=True)
+        return
+    if 수량 <= 0:
+        await interaction.response.send_message("수량은 1 이상이어야 한다.", ephemeral=True)
+        return
+    for _ in range(수량): add_item(유저.id, 아이템)
+    await interaction.response.send_message(f"{유저.display_name}의 가방에 {아이템} {수량}개를 추가했다.", ephemeral=True)
+
+@gather_bot.tree.command(name="아이템제거", description="[교사 전용] 유저 가방에서 맨드레이크를 제거한다")
+@app_commands.describe(유저="대상 유저", 아이템="맨드레이크 이름", 수량="제거할 수량")
+async def gather_remove(interaction: discord.Interaction, 유저: discord.Member, 아이템: str, 수량: int):
+    if not is_teacher(interaction.user):
+        await interaction.response.send_message("교사 전용 명령어입니다.", ephemeral=True)
+        return
+    if 아이템 not in VALID_GATHER:
+        await interaction.response.send_message(f"'{아이템}'는 없는 아이템이다.", ephemeral=True)
+        return
+    if 수량 <= 0:
+        await interaction.response.send_message("수량은 1 이상이어야 한다.", ephemeral=True)
+        return
+    removed = remove_item(유저.id, 아이템, 수량)
+    if removed == 0:
+        await interaction.response.send_message(f"{유저.display_name}의 가방에 {아이템}이 없다.", ephemeral=True)
+    else:
+        await interaction.response.send_message(f"{유저.display_name}의 가방에서 {아이템} {removed}개를 제거했다.", ephemeral=True)
+
+# =========================================================
+# 요리봇
+# =========================================================
+cooking_sessions = {}
+
+SUCCESS_WINDOW = 0.5  # 성공 판정 범위 ±0.5초
+TIMING_OPTIONS = [5, 6, 7, 8, 9, 10, ]  # 랜덤 선택할 초
+
+
+class CookingView(discord.ui.View):
+    def __init__(self, user_id: int, target_time: float):
+        super().__init__(timeout=30)
+        self.user_id = user_id
+        self.finished = False
+        self.target_time = target_time  # 버튼 눌러야 할 목표 시간(초)
+        self.start_time = None  # 요리 시작 시각
+
+    @discord.ui.button(label="요리 완료!", style=discord.ButtonStyle.primary)
+    async def finish_cooking(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("네 요리가 아니다.", ephemeral=True)
+            return
+        if self.finished:
+            await interaction.response.defer()
+            return
+
+        self.finished = True
+        elapsed = asyncio.get_event_loop().time() - self.start_time
+        diff = elapsed - self.target_time
+
+        session = cooking_sessions.pop(self.user_id, None)
+        if session and session.get("task"):
+            session["task"].cancel()
+
+        await interaction.response.defer()
+        self.clear_items()
+        await interaction.message.edit(view=self)
+
+        if abs(diff) <= SUCCESS_WINDOW:
+            await interaction.followup.send("🌟✨ 요리 성공! ✨🌟")
+        elif diff < 0:
+            await interaction.followup.send("덜익었다!")
+        else:
+            await interaction.followup.send("으악! 요리가 타버렸다! 타이밍을 잘 맞춰보자...")
+
+
+async def run_cooking(message, view):
+    user_id = message.author.id
+    target = view.target_time
+    try:
+        view.start_time = asyncio.get_event_loop().time()
+
+        # 1, 2, 3 카운트
+        for count in [1, 2, 3]:
+            if view.finished or user_id not in cooking_sessions:
+                return
+            await cooking_sessions[user_id]["message"].edit(
+                content=f"**{target}초 후에 버튼을 눌러**\n{count}",
+                view=view
+            )
+            await asyncio.sleep(1)
+
+        # 3 이후 ■ 계속 표시 (target초까지)
+        elapsed = asyncio.get_event_loop().time() - view.start_time
+        remaining = target - elapsed
+        interval = 0.3
+        while remaining > 0:
+            if view.finished or user_id not in cooking_sessions:
+                return
+            await cooking_sessions[user_id]["message"].edit(
+                content=f"**{target}초 후에 버튼을 눌러**\n■",
+                view=view
+            )
+            await asyncio.sleep(min(interval, remaining))
+            remaining -= interval
+
+        # target초 지남 → 0.5초 더 기다려서 늦게 눌러도 판정
+        await asyncio.sleep(SUCCESS_WINDOW)
+
+        # 그래도 안 눌렀으면 실패
+        if user_id in cooking_sessions and not view.finished:
+            view.finished = True
+            session = cooking_sessions.pop(user_id)
+            view.clear_items()
+            await session["message"].edit(view=view)
+            await message.channel.send("으악! 요리가 타버렸다! 다음에 다시 시도해보자...")
+
+    except asyncio.CancelledError:
+        pass
+
+
+cook_intents = discord.Intents.default()
+cook_intents.message_content = True
+cook_bot = commands.Bot(command_prefix="~", intents=cook_intents)
+
+
+@cook_bot.event
+async def on_ready():
+    await cook_bot.tree.sync()
+    print(f"{cook_bot.user} 요리봇 로그인 완료.")
+
+
+@cook_bot.event
+async def on_message(message):
+    if message.author.bot or message.content.strip() != "요리!":
+        return
+    user_id = message.author.id
+
+    if user_id in cooking_sessions:
+        await message.channel.send("이미 요리 중이다.", delete_after=3)
+        return
+
+    target = random.choice(TIMING_OPTIONS)
+    view = CookingView(user_id, target)
+    sent = await message.channel.send(
+        f"**{target}초 후에 버튼을 눌러**\n준비...",
+        view=view
+    )
+    task = asyncio.create_task(run_cooking(message, view))
+    cooking_sessions[user_id] = {"message": sent, "task": task}
+
+# =========================================================
+# 세 봇 동시 실행
+# =========================================================
+async def main():
+    await asyncio.gather(
+        fish_bot.start(TOKEN_FISHING),
+        gather_bot.start(TOKEN_GATHERING),
+        cook_bot.start(TOKEN_COOKING),
+    )
+
+if __name__ == "__main__":
+    asyncio.run(main())
